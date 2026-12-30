@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   build:
-    if: github.repository == 'decadance/highball-pr56-build' && github.event.repository.private == false && github.run_number == 1 && github.run_attempt == 1
+    if: github.repository == 'decadance/highball-pr56-build' && github.event.repository.private == false && github.run_number == 2 && github.run_attempt == 1
     runs-on: macos-15-intel
     timeout-minutes: 180
     env:
@@ -38,13 +38,41 @@ jobs:
           cd src/sources/wine
           for p in ../../../patches/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; patch -p1 < "$p"; done
       - name: toolchain
+        timeout-minutes: 30
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_CORE_PIN: 252c29dbece147fa170e1755c0d68c18ffe3d651
         run: |
           set -euo pipefail
-          brew install -q mingw-w64 bison pkg-config ccache gnutls freetype sdl2 libpng jpeg-turbo gstreamer molten-vk || true
+          need=()
+          for f in mingw-w64 bison pkg-config gnutls freetype sdl2 libpng jpeg-turbo gstreamer molten-vk; do
+            brew list --formula "$f" >/dev/null 2>&1 && echo "have $f" || need+=("$f")
+          done
+          if [ ${#need[@]} -gt 0 ]; then
+            # Homebrew stopped bottling new versions for Intel Macs in the autumn of 2026, so today's
+            # formulae build gstreamer's whole closure from source (llvm, rust, go, dart, gtk4: run
+            # 51702221542 was still on openssl after the hour, 2026-12-25). homebrew-core as it was on
+            # 2026-09-01 still has Intel (sonoma) bottles for all of it, and old bottles stay on ghcr.io,
+            # so install from that snapshot. gstreamer is 1.28.6 there, the engines' runtime carries 1.28.
+            core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+            if [ -e "$core" ]; then mv "$core" "$RUNNER_TEMP/original-homebrew-core"; fi
+            mkdir -p "$core"
+            git -C "$core" init -q
+            git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core
+            git -C "$core" fetch -q --depth 1 origin "$HOMEBREW_CORE_PIN"
+            git -C "$core" checkout -q FETCH_HEAD
+            test "$(git -C "$core" rev-parse HEAD)" = "$HOMEBREW_CORE_PIN"
+            echo "installing ${need[*]} from homebrew-core $HOMEBREW_CORE_PIN"
+            export HOMEBREW_NO_INSTALL_FROM_API=1
+            brew fetch --force-bottle "${need[@]}"
+            brew install --force-bottle -q "${need[@]}"
+          fi
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           x86_64-w64-mingw32-gcc --version | head -1
           i686-w64-mingw32-gcc --version | head -1
-
       - name: configure and build
         run: |
           set -euo pipefail
@@ -58,9 +86,9 @@ jobs:
             --without-krb5 --without-netapi --without-oss --without-pulse \
             --without-sane --with-sdl --without-udev --without-usb --without-v4l2 --without-x \
             --disable-tests \
-            CC="ccache clang" CXX="ccache clang++" \
-            CROSSCC="ccache x86_64-w64-mingw32-gcc" \
-            i386_CC="ccache i686-w64-mingw32-gcc" x86_64_CC="ccache x86_64-w64-mingw32-gcc" \
+            CC="clang" CXX="clang++" \
+            CROSSCC="x86_64-w64-mingw32-gcc" \
+            i386_CC="i686-w64-mingw32-gcc" x86_64_CC="x86_64-w64-mingw32-gcc" \
             i386_CFLAGS="-g -O2 -msse2 -mfpmath=sse -mincoming-stack-boundary=2"
           make -j"$(sysctl -n hw.ncpu)"
           make install-lib
@@ -110,6 +138,7 @@ jobs:
 
           grep -aFq HB_MAC_MOUSE_THREAD out/engine/lib/wine/x86_64-unix/winemac.so
           tar -C out -czf wine11-pr56-3e89a92.tar.gz ./engine
+          test "$(stat -f %z wine11-pr56-3e89a92.tar.gz)" -lt 450000000
           shasum -a 256 wine11-pr56-3e89a92.tar.gz | tee wine11-pr56-3e89a92.tar.gz.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   build:
-    if: github.repository == 'decadance/highball-pr56-build' && github.event.repository.private == false && github.event.before == 'fddfcc27101175cfe03e9c394f87b9a9c43192fa' && github.run_attempt == 1
+    if: github.repository == 'decadance/highball-pr56-build' && github.event.repository.private == false && github.event.before == '7ad97b9ceb29f151a0cefec3ae04d7c4ac5f88b1' && github.run_attempt == 1
     runs-on: macos-15-intel
     timeout-minutes: 75
     env:
@@ -189,7 +189,7 @@ jobs:
         run: |
           set -euo pipefail
           need=()
-          for f in mingw-w64 bison pkg-config gnutls freetype sdl2 libpng jpeg-turbo gstreamer molten-vk; do
+          for f in mingw-w64 bison pkg-config gnutls freetype sdl2 libpng jpeg-turbo molten-vk; do
             brew list --formula "$f" >/dev/null 2>&1 && echo "have $f" || need+=("$f")
           done
           if [ ${#need[@]} -gt 0 ]; then
@@ -223,7 +223,7 @@ jobs:
             --enable-archs=i386,x86_64 \
             --with-mingw \
             --without-alsa --without-capi --with-coreaudio --without-cups --without-dbus \
-            --without-fontconfig --with-freetype --with-gnutls --without-gphoto --with-gstreamer \
+            --without-fontconfig --with-freetype --with-gnutls --without-gphoto --without-gstreamer \
             --without-krb5 --without-netapi --without-oss --without-pulse \
             --without-sane --with-sdl --without-udev --without-usb --without-v4l2 --without-x \
             --disable-tests \
@@ -240,7 +240,8 @@ jobs:
           for rp in $(otool -l winemac.so | awk '/LC_RPATH/ {getline; getline; print $2}' | grep -E '^/(usr/local|opt/homebrew)/' || true); do
             install_name_tool -delete_rpath "$rp" winemac.so
           done
-          lipo -verify_arch x86_64 winemac.so
+          export LC_ALL=C
+          lipo winemac.so -verify_arch x86_64
           otool -L winemac.so | tee links.txt
           grep -q 'GameController.framework' links.txt
           grep -q '@rpath/win32u.so' links.txt
@@ -257,7 +258,12 @@ jobs:
           Incremental build for a separate engine directory. Set HB_GCMOUSE=0 to disable.
           Source: copy the inputs.json Wine source, apply patches/*.patch in sorted order then gcmouse.patch.
           BASE
-          cp src/sources/wine/COPYING.LIB COPYING.LIB
+          if test -s src/sources/wine/COPYING.LIB; then
+            cp src/sources/wine/COPYING.LIB COPYING.LIB
+          else
+            curl -fsSL --retry 3 https://raw.githubusercontent.com/wine-mirror/wine/wine-11.0/COPYING.LIB -o COPYING.LIB
+            echo 'e237fa56668030e928551ddd60f05df5fe957f75eab874bbd017e085ed722e7c  COPYING.LIB' | shasum -a 256 -c -
+          fi
           shasum -a 256 winemac.so gcmouse.patch base.txt exports.txt links.txt COPYING.LIB | tee SHA256SUMS
           test "$(stat -f %z winemac.so)" -lt 5000000
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

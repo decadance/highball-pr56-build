@@ -1,4 +1,4 @@
-name: Build Wine 11 with Highball PR 56
+name: Build Wine 11 PR56 with GCMouse (incremental)
 'on':
   push:
     branches: [main]
@@ -7,9 +7,9 @@ permissions:
   contents: read
 jobs:
   build:
-    if: github.repository == 'decadance/highball-pr56-build' && github.event.repository.private == false && github.run_number == 2 && github.run_attempt == 1
+    if: github.repository == 'decadance/highball-pr56-build' && github.event.repository.private == false && github.event.before == 'fddfcc27101175cfe03e9c394f87b9a9c43192fa' && github.run_attempt == 1
     runs-on: macos-15-intel
-    timeout-minutes: 180
+    timeout-minutes: 75
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
@@ -37,6 +37,147 @@ jobs:
           set -euo pipefail
           cd src/sources/wine
           for p in ../../../patches/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; patch -p1 < "$p"; done
+      - name: Adapt GCMouse to the pinned Wine 11 event queue
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          from difflib import unified_diff
+          import re
+          root = Path("src/sources/wine")
+          drv = root / "dlls/winemac.drv"
+          diff = []
+          def change(f, original, new):
+              name = f.relative_to(root).as_posix()
+              diff.extend(unified_diff(original.splitlines(True), new.splitlines(True), "a/"+name, "b/"+name))
+              f.write_text(new)
+          m = drv / "Makefile.in"
+          s = m.read_text()
+          assert s.count("-framework AppKit") == 1 and "GameController" not in s
+          change(m, s, s.replace("-framework AppKit", "-framework AppKit -framework GameController"))
+          p = drv / "cocoa_app.m"
+          s = p.read_text()
+          assert "queueForMouseEventInWindow:" in s and "mouseIsLocked" in s
+          anchor = "static WineEventQueue* mouseInputQueue;"
+          assert s.count(anchor) == 1
+          t = r'''#import <GameController/GameController.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          ''' + s.replace(anchor, anchor + '''
+          static NSTimeInterval hbLastRaw, hbWaitingSince;
+          static double hbRemX, hbRemY;
+          ''')
+          code = r'''    // Wine 11 / Highball PR56: use GameController deltas for mouse look.
+              // Inspired by Wine cb34d5d2 (E. Hayatov, M.-A. Zent), LGPL-2.1-or-later.
+              // Retain the PR56 queue and Wine 11 ABI. No change to clicks or scroll.
+              - (WineWindow*) hbLockedTarget
+              {
+                  if (![NSApp isActive] || ![self mouseIsLocked] || [windowsBeingDragged count]) return nil;
+                  WineWindow *w = mouseCaptureWindow ?: (WineWindow*)[NSApp keyWindow];
+                  if (![w isKindOfClass:[WineWindow class]]) w = [self frontWineWindow];
+                  return [w isKindOfClass:[WineWindow class]] && [w isVisible] ? w : nil;
+              }
+
+              - (void) hbReceiveMotionX:(float)dx y:(float)dy
+              {
+                  static BOOL reported;
+                  WineWindow *w = [self hbLockedTarget];
+                  if (!w || (!dx && !dy)) return;
+                  NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+                  if (now - hbLastRaw > 0.25) hbRemX = hbRemY = 0;
+                  hbLastRaw = now;
+                  hbWaitingSince = 0;
+                  hbRemX += dx;
+                  hbRemY -= dy;
+                  int x = (int)hbRemX, y = (int)hbRemY;
+                  if (!x && !y) return;
+                  hbRemX -= x;
+                  hbRemY -= y;
+                  macdrv_event *ev = macdrv_create_event(MOUSE_MOVED_RELATIVE, w);
+                  if (!ev) return;
+                  ev->mouse_moved.x = x;
+                  ev->mouse_moved.y = y;
+                  ev->mouse_moved.time_ms = [self ticksForEventTime:now];
+                  ev->mouse_moved.drag = [NSEvent pressedMouseButtons] != 0;
+                  [[self queueForMouseEventInWindow:w] postEvent:ev];
+                  macdrv_release_event(ev);
+                  if (!reported)
+                  {
+                      reported = YES;
+                      fprintf(stderr, "HB_GCMOUSE: first locked delta posted (pid=%d)\n", (int)getpid());
+                  }
+              }
+
+              - (void) hbAttachMouse:(GCMouse*)device
+              {
+                  GCMouseInput *input = [device mouseInput];
+                  if (!input || [input mouseMovedHandler]) return;
+                  [input setMouseMovedHandler:^(GCMouseInput *sender, float x, float y) {
+                      if ([NSThread isMainThread]) [self hbReceiveMotionX:x y:y];
+                      else dispatch_async(dispatch_get_main_queue(), ^{ [self hbReceiveMotionX:x y:y]; });
+                  }];
+              }
+
+              - (BOOL) hbUseRawMotion
+              {
+                  static BOOL started, disabled;
+                  if (disabled) return NO;
+                  if (![self mouseIsLocked] || ![NSApp isActive])
+                  {
+                      hbLastRaw = hbWaitingSince = 0;
+                      return NO;
+                  }
+                  if (!started)
+                  {
+                      started = YES;
+                      const char *value = getenv("HB_GCMOUSE");
+                      if (value && !strcmp(value, "0"))
+                      {
+                          disabled = YES;
+                          fprintf(stderr, "HB_GCMOUSE: disabled (pid=%d)\n", (int)getpid());
+                          return NO;
+                      }
+                      NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+                      [nc addObserverForName:GCMouseDidConnectNotification object:nil
+                                       queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+                          [self hbAttachMouse:(GCMouse*)[n object]];
+                      }];
+                      [nc addObserverForName:GCMouseDidDisconnectNotification object:nil
+                                       queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+                          hbLastRaw = hbWaitingSince = 0;
+                      }];
+                      for (GCMouse *device in [GCMouse mice]) [self hbAttachMouse:device];
+                      fprintf(stderr, "HB_GCMOUSE: listening (pid=%d)\n", (int)getpid());
+                  }
+
+                  // Never suppress Cocoa on device presence alone. Recover on signal loss.
+                  if (hbLastRaw <= 0) return NO;
+                  NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+                  if (now - hbLastRaw > 0.10)
+                  {
+                      if (!hbWaitingSince) hbWaitingSince = now;
+                      if (now - hbWaitingSince > 0.05) return NO;
+                  }
+                  WineWindow *w = [self hbLockedTarget];
+                  if (!w) return NO;
+                  if (lastTargetWindow != w)
+                  {
+                      lastTargetWindow = w;
+                      [self updateCursor:FALSE];
+                  }
+                  return YES;
+              }
+
+          '''
+          hit = re.search(r'(?m)^ *- *\(void\) *handleMouseMove: *\(NSEvent *\*\) *anEvent\s*\{', t)
+          assert hit
+          t = t[:hit.start()] + code + hit.group() + '\n        if ([self hbUseRawMotion]) return;' + t[hit.end():]
+          change(p, s, t)
+          Path("gcmouse.patch").write_text(''.join(diff))
+          PY
+          cat gcmouse.patch
       - name: toolchain
         timeout-minutes: 30
         env:
@@ -90,62 +231,45 @@ jobs:
             CROSSCC="x86_64-w64-mingw32-gcc" \
             i386_CC="i686-w64-mingw32-gcc" x86_64_CC="x86_64-w64-mingw32-gcc" \
             i386_CFLAGS="-g -O2 -msse2 -mfpmath=sse -mincoming-stack-boundary=2"
-          make -j"$(sysctl -n hw.ncpu)"
-          make install-lib
-      - name: engine layout
+          make -j"$(sysctl -n hw.ncpu)" dlls/winemac.drv/winemac.so
+      - name: Check Wine driver and package only the changed component
         run: |
           set -euo pipefail
-          # Highball's engine layout: engine/{bin,lib,share}, renderers/, frameworks/, tools/, manifest.json
-          mkdir -p out/renderers out/frameworks out/tools
-          test -x out/engine/bin/wine
-          out/engine/bin/wine --version || true
-
-          # Use the exact add-ons pinned by the stock r35 archive.
-          curl -fsSL --retry 3 -o stock.tar.gz https://github.com/gauthierpiarrette/highball-engine/releases/download/engine-wine-11.0-20261114T185735Z-fiber-mirror-switch/engine-wine-11.0-20261114T185735Z-fiber-mirror-switch.tar.gz
-          echo "ee1609f037b77d9a1896f3444c7d939ce91f39c81ffa729fdf4d6bdddb34af89  stock.tar.gz" | shasum -a 256 -c -
-          tar -xzf stock.tar.gz -C out ./engine/share/wine/mono ./engine/share/wine/gecko ./engine/lib/wine/i386-windows/winemetal.dll ./engine/lib/wine/x86_64-windows/winemetal.dll
-          # Strip debug info: the PE builtins come out of the compile 5 to 7 times larger than
-          # the ones Sikarugir ships (ntdll.dll 4.7 MB against 0.7 MB). Exports and the Unix
-          # side's global symbols stay, which is what Wine's loader needs.
-          before=$(du -sm out/engine | cut -f1)
-          find out/engine/lib/wine/x86_64-windows out/engine/lib/wine/i386-windows \( -name '*.dll' -o -name '*.exe' -o -name '*.sys' -o -name '*.drv' -o -name '*.cpl' -o -name '*.ocx' -o -name '*.acm' -o -name '*.tlb' \) -type f -print0 \
-            | xargs -0 -n 50 x86_64-w64-mingw32-strip --strip-debug 2>/dev/null || true
-          find out/engine/lib/wine/x86_64-unix -name '*.so' -type f -print0 | xargs -0 -n 50 strip -x -S 2>/dev/null || true
-          strip -x -S out/engine/bin/wine out/engine/bin/wineserver 2>/dev/null || true
-          # No Homebrew paths in the Unix side. winegstreamer.so linked GLib, GStreamer and gettext,
-          # and winedmo.so FFmpeg, by their absolute Homebrew paths, with an rpath into Homebrew's
-          # Cellar. dyld opens an absolute path when it exists, so on a Mac with Intel Homebrew's
-          # glib or gstreamer the process got those beside the frameworks' GStreamer plugins: two
-          # GLib type systems, and Steam's web helper died on "type_data_ref_Wm: assertion failed"
-          # while Wine 10 ran (r8 to r31, highball#698). As in Sikarugir's Wine 10 build they become
-          # @rpath names, which resolve through DYLD_FALLBACK_LIBRARY_PATH to the engine's
-          # frameworks: the copy every Mac without Homebrew already got. The modules are unsigned,
-          # so nothing needs signing again.
-          find out/engine/lib/wine/x86_64-unix -name '*.so' -type f | while read -r f; do
-            for ref in $(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -E '^/(usr/local|opt/homebrew)/' || true); do
-              install_name_tool -change "$ref" "@rpath/$(basename "$ref")" "$f"
-            done
-            for rp in $(otool -l "$f" | awk '/LC_RPATH/ {getline; getline; print $2}' | grep -E '^/(usr/local|opt/homebrew)/' || true); do
-              install_name_tool -delete_rpath "$rp" "$f"
-            done
+          cp build/dlls/winemac.drv/winemac.so winemac.so
+          strip -x -S winemac.so
+          for rp in $(otool -l winemac.so | awk '/LC_RPATH/ {getline; getline; print $2}' | grep -E '^/(usr/local|opt/homebrew)/' || true); do
+            install_name_tool -delete_rpath "$rp" winemac.so
           done
-          left=$(find out/engine/lib/wine/x86_64-unix out/engine/bin -type f -print0 \
-            | xargs -0 otool -l 2>/dev/null | grep -E '^ +(name|path) /(usr/local|opt/homebrew)/' || true)
-          if [ -n "$left" ]; then echo "Homebrew paths left in the engine:"; echo "$left"; exit 1; fi
-          echo "winegstreamer.so links: $(otool -L out/engine/lib/wine/x86_64-unix/winegstreamer.so | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System)\// {printf "%s ", $1}')"
-          echo "engine size: ${before} MB -> $(du -sm out/engine | cut -f1) MB"
-          out/engine/bin/wine --version
-
-          grep -aFq HB_MAC_MOUSE_THREAD out/engine/lib/wine/x86_64-unix/winemac.so
-          tar -C out -czf wine11-pr56-3e89a92.tar.gz ./engine
-          test "$(stat -f %z wine11-pr56-3e89a92.tar.gz)" -lt 450000000
-          shasum -a 256 wine11-pr56-3e89a92.tar.gz | tee wine11-pr56-3e89a92.tar.gz.sha256
+          lipo -verify_arch x86_64 winemac.so
+          otool -L winemac.so | tee links.txt
+          grep -q 'GameController.framework' links.txt
+          grep -q '@rpath/win32u.so' links.txt
+          if grep -Eq '/(usr/local|opt/homebrew)/' links.txt; then exit 1; fi
+          grep -aFq 'HB_GCMOUSE: first locked delta posted' winemac.so
+          grep -aFq 'HB_MAC_MOUSE_THREAD' winemac.so
+          nm -gUj winemac.so | LC_ALL=C sort > exports.txt
+          printf '%s\n' ___wine_unix_call_funcs ___wine_unix_call_wow64_funcs _macdrv_functions | diff -u - exports.txt
+          cat > base.txt <<'BASE'
+          Highball PR56 3e89a92956efec340929926c796fd8a18cb8b1b5, Wine 11, macOS 14+ x86_64
+          Base workflow fddfcc27101175cfe03e9c394f87b9a9c43192fa, run 52746851966
+          Base tar.gz SHA256 82295a3ab1e761b5f7a0791e1c3169f9e042d6687bbd0f5b5497fe64eff16259
+          Base engine/lib/wine/x86_64-unix/winemac.so SHA256 2110d58e38dd2a09c8641b25eb9e1391b9d50f9f5751fcdcb9e2004969f974eb
+          Incremental build for a separate engine directory. Set HB_GCMOUSE=0 to disable.
+          Source: copy the inputs.json Wine source, apply patches/*.patch in sorted order then gcmouse.patch.
+          BASE
+          cp src/sources/wine/COPYING.LIB COPYING.LIB
+          shasum -a 256 winemac.so gcmouse.patch base.txt exports.txt links.txt COPYING.LIB | tee SHA256SUMS
+          test "$(stat -f %z winemac.so)" -lt 5000000
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: wine11-pr56-3e89a92
+          name: wine11-pr56-gcmouse
           path: |
-            wine11-pr56-3e89a92.tar.gz
-            wine11-pr56-3e89a92.tar.gz.sha256
+            winemac.so
+            gcmouse.patch
+            base.txt
+            exports.txt
+            links.txt
+            COPYING.LIB
+            SHA256SUMS
           if-no-files-found: error
-          compression-level: 0
           retention-days: 1
